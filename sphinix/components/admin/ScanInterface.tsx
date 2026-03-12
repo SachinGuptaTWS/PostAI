@@ -105,8 +105,8 @@ export default function ScanInterface() {
         body: JSON.stringify({
           receiverName: result.extractedName || "Unknown",
           department: result.extractedDepartment || "Unknown",
-          address: result.extractedAddress,
-          pincode: result.extractedPincode,
+          address: result.extractedAddress ?? result.resolvedAddressFromPincode ?? undefined,
+          pincode: result.extractedPincode ?? result.resolvedPincodeFromAddress ?? undefined,
           userId: selectedUserId,
           fromScan: true,
         }),
@@ -292,6 +292,8 @@ export default function ScanInterface() {
                     { label: "Department", value: result.extractedDepartment },
                     { label: "Address", value: result.extractedAddress },
                     { label: "PIN code", value: result.extractedPincode },
+                    ...(result.resolvedAddressFromPincode ? [{ label: "Address for PIN (Postal API)", value: result.resolvedAddressFromPincode }] : []),
+                    ...(result.resolvedPincodeFromAddress ? [{ label: "PIN for address (Postal API)", value: result.resolvedPincodeFromAddress }] : []),
                   ].map(({ label, value }, i, arr) => (
                     <div key={label} style={{ display: "flex", gap: "12px", padding: "9px 14px", borderBottom: i < arr.length - 1 ? "1px solid #f3f4f6" : "none", background: "#fafafa" }}>
                       <span style={{ fontSize: "12px", color: "#9ca3af", width: "110px", flexShrink: 0, paddingTop: "1px" }}>{label}</span>

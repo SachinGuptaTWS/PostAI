@@ -54,6 +54,10 @@ export interface AiIdentifyResult {
   } | null;
   confidence: "high" | "medium" | "low" | "none";
   suggestions: AiSuggestion[];
+  /** Address details from Indian Postal API when extractedPincode was used (api.postalpincode.in) */
+  resolvedAddressFromPincode?: string | null;
+  /** PIN code from Indian Postal API when address/post office name was used (api.postalpincode.in) */
+  resolvedPincodeFromAddress?: string | null;
 }
 
 export interface NotificationItem {

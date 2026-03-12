@@ -1,12 +1,90 @@
 import { NextRequest, NextResponse } from "next/server";
+import { spawn } from "child_process";
+import path from "path";
 import { GoogleGenAI } from "@google/genai";
 import { db } from "@/lib/db";
 import { users } from "@/lib/schema";
 import { eq } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
-import type { AiIdentifyResult, AiSuggestion } from "@/types";
+import { fetchByPincode, fetchByPostOfficeName, formatPostOfficeAddress } from "@/lib/postal-api";
+import type { AiIdentifyResult } from "@/types";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
+
+const PYTHON_FALLBACK_TIMEOUT_MS = 30_000;
+
+async function runPythonOcrFallback(
+  imageBase64: string,
+  mimeType: string,
+  userList: { id: number; name: string; rollNumber: string | null; department: string | null }[]
+): Promise<AiIdentifyResult | null> {
+  const scriptPath = path.join(process.cwd(), "scripts", "ocr_match.py");
+  const input = JSON.stringify({
+    image_base64: imageBase64,
+    mime_type: mimeType,
+    users: userList.map((u) => ({ id: u.id, name: u.name, rollNumber: u.rollNumber, department: u.department })),
+  });
+
+  return new Promise<AiIdentifyResult | null>((resolve) => {
+    const pyCmd = process.platform === "win32" ? "python" : "python3";
+    const py = spawn(pyCmd, [scriptPath], { stdio: ["pipe", "pipe", "pipe"] });
+    const timeout = setTimeout(() => {
+      py.kill("SIGTERM");
+      resolve(null);
+    }, PYTHON_FALLBACK_TIMEOUT_MS);
+
+    let stdout = "";
+    let stderr = "";
+    py.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+    py.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    py.on("error", () => { clearTimeout(timeout); resolve(null); });
+    py.on("close", (code) => {
+      clearTimeout(timeout);
+      if (code !== 0) {
+        if (stderr) console.warn("[Python OCR fallback stderr]", stderr);
+        resolve(null);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim()) as AiIdentifyResult;
+        const validConfidences = ["high", "medium", "low", "none"];
+        if (!validConfidences.includes(parsed.confidence)) parsed.confidence = "none";
+        if (!Array.isArray(parsed.suggestions)) parsed.suggestions = [];
+        resolve(parsed);
+      } catch {
+        resolve(null);
+      }
+    });
+    py.stdin?.write(input, () => py.stdin?.end());
+  });
+}
+
+/** Enrich result with Indian Postal PIN Code API: pincode → address, address → pincode (see https://www.postalpincode.in/Api-Details) */
+async function enrichWithPostalApi(parsed: AiIdentifyResult): Promise<AiIdentifyResult> {
+  const pincode = parsed.extractedPincode?.replace(/\D/g, "").slice(0, 6);
+  const hasPincode = pincode?.length === 6;
+  const hasAddress = !!parsed.extractedAddress?.trim();
+
+  if (hasPincode) {
+    const res = await fetchByPincode(pincode!);
+    if (res?.PostOffice?.[0]) {
+      parsed.resolvedAddressFromPincode = formatPostOfficeAddress(res.PostOffice[0]);
+    }
+  }
+
+  if (hasAddress && !hasPincode) {
+    const searchTerm = parsed.extractedAddress!.trim().split(/[\n,]+/)[0]?.slice(0, 50) || parsed.extractedDepartment?.slice(0, 50);
+    if (searchTerm) {
+      const res = await fetchByPostOfficeName(searchTerm);
+      const first = res?.PostOffice?.[0];
+      if (first?.PINCode) {
+        parsed.resolvedPincodeFromAddress = first.PINCode;
+      }
+    }
+  }
+
+  return parsed;
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -102,9 +180,15 @@ Rules:
     }
 
     if (!response) {
-      console.error("[AI identify] All models exhausted:", lastError);
+      console.warn("[AI identify] Gemini unavailable, using Python OCR fallback");
+      const fallback = await runPythonOcrFallback(imageBase64, imageFile.type, allUsers);
+      if (fallback) {
+        const enriched = await enrichWithPostalApi(fallback);
+        return NextResponse.json(enriched);
+      }
+      console.error("[AI identify] All models exhausted and Python fallback failed:", lastError);
       return NextResponse.json(
-        { error: "Gemini quota exceeded on all available models. Please try again later or check your API key at aistudio.google.com." },
+        { error: "AI identification unavailable (quota exceeded and fallback failed). Try again later or check API key at aistudio.google.com." },
         { status: 503 }
       );
     }
@@ -128,7 +212,8 @@ Rules:
     if (!validConfidences.includes(parsed.confidence)) parsed.confidence = "none";
     if (!Array.isArray(parsed.suggestions)) parsed.suggestions = [];
 
-    return NextResponse.json(parsed);
+    const enriched = await enrichWithPostalApi(parsed);
+    return NextResponse.json(enriched);
   } catch (err) {
     console.error("[POST /api/ai/identify]", err);
     return NextResponse.json({ error: "Internal server error during AI identification." }, { status: 500 });
